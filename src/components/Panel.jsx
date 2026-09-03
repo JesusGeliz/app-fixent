@@ -1,17 +1,42 @@
 import { useState, useEffect, useRef } from 'react';
 import { 
   Inbox, PlusCircle, Users, Search, Bell, PenLine, Menu, X, Mail, LogOut, PieChart, Settings, Globe, XCircle, LayoutDashboard, FileDown, Volume2, VolumeX,
-  Wrench, Layers, User, Handshake, Lock, WifiOff, Wifi, Activity, Save, SearchX, SlidersHorizontal, Briefcase, ShieldCheck, CheckCircle2, AlertCircle, Clock, Check, MailOpen, AlertTriangle, ChevronDown, ChevronUp, RotateCcw
+  Wrench, Layers, User, Handshake, Lock, WifiOff, Wifi, Activity, Save, SearchX, SlidersHorizontal, Briefcase, ShieldCheck, CheckCircle2, AlertCircle, Clock, Check, MailOpen, AlertTriangle, ChevronDown, ChevronUp, RotateCcw, QrCode
 } from 'lucide-react';
 import { auth, db } from '../firebase';
 import { signOut } from 'firebase/auth';
 import { collection, addDoc, onSnapshot, query, orderBy, updateDoc, doc, deleteDoc } from 'firebase/firestore';
 import { motion, AnimatePresence } from 'framer-motion'; 
 import FixentLogo from './FixentLogo';
+import GeneradorQR from './GeneradorQR';
 import { useEstadoRed } from '../hooks/useEstadoRed';
+
+// === MAPA DE SECCIONES (navegación de primer nivel) ===
+// Cada entrada del sidebar y la miga de pan se derivan de aquí, de modo que añadir
+// un módulo nuevo (HU-01, HU-03...) sea una sola entrada en este mapa.
+const SECCIONES = {
+  equipo: { es: 'Equipo & Especialidades', en: 'Team & Specialties', icono: Users },
+  qrs: { es: 'Configuración & QRs', en: 'Settings & QRs', icono: QrCode },
+  notificaciones: { es: 'Centro de Notificaciones', en: 'Notifications Center', icono: Bell },
+};
+
+const EnlaceSeccion = ({ icono: Icono, etiqueta, activo, onClick }) => (
+  <button
+    onClick={onClick}
+    className={`relative w-full flex items-center gap-3 px-3 py-2 text-sm rounded-lg overflow-hidden transition-colors text-left ${activo ? 'bg-slate-800/80 text-white font-semibold' : 'text-slate-400 font-medium hover:text-slate-200 hover:bg-slate-800/50'}`}
+  >
+    {activo && <div className="absolute left-0 top-0 bottom-0 w-1 bg-cyan-500" />}
+    <Icono className={`h-5 w-5 shrink-0 ${activo ? 'text-cyan-400' : ''}`} /> {etiqueta}
+  </button>
+);
 
 export default function PanelControl() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  // Navegación de primer nivel (clave de SECCIONES) y pestañas internas de la
+  // sección de equipo. Separar ambos ejes evita que una pestaña pueda "apagar"
+  // una sección completa.
+  const [seccionActiva, setSeccionActiva] = useState('equipo');
   const [tabActiva, setTabActiva] = useState('tecnicos'); 
   
   // === ESTADO Y PERSISTENCIA DE IDIOMA (i18n) ===
@@ -363,9 +388,19 @@ export default function PanelControl() {
     } catch(err){}
   };
 
+  // Navegación de primer nivel. Limpia la búsqueda global porque su vista tiene
+  // precedencia de render sobre cualquier sección, y cierra el sidebar móvil.
+  const irASeccion = (seccion) => {
+    setSeccionActiva(seccion);
+    setSidebarOpen(false);
+    setBusqueda('');
+    setCategoriasSeleccionadas([]);
+    setFiltroEstado('todos');
+  };
+
   const abrirHistorialCompleto = () => {
     setShowNotificaciones(false);
-    setTabActiva('historial-notificaciones');
+    irASeccion('notificaciones');
   };
 
   // === FUNCIONES CRUD DE TÉCNICOS (FIREBASE REAL) ===
@@ -953,8 +988,15 @@ export default function PanelControl() {
           <div>
             <h3 className="px-3 text-[10px] font-bold tracking-widest text-slate-500 uppercase mb-2">{idioma === 'es' ? 'Administración' : 'Administration'}</h3>
             <div className="space-y-1">
-              <a href="#" className="relative flex items-center gap-3 px-3 py-2 text-sm font-semibold rounded-lg bg-slate-800/80 text-white overflow-hidden"><div className="absolute left-0 top-0 bottom-0 w-1 bg-cyan-500"></div><Users className="h-5 w-5 text-cyan-400" /> {idioma === 'es' ? 'Equipo & Especialidades' : 'Team & Specialties'}</a>
-              <a href="#" className="flex items-center gap-3 px-3 py-2 text-sm font-medium rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 transition-colors"><Settings className="h-5 w-5" /> {idioma === 'es' ? 'Configuración & QRs' : 'Settings & QRs'}</a>
+              {['equipo', 'qrs'].map((clave) => (
+                <EnlaceSeccion
+                  key={clave}
+                  icono={SECCIONES[clave].icono}
+                  etiqueta={SECCIONES[clave][idioma] ?? SECCIONES[clave].es}
+                  activo={seccionActiva === clave}
+                  onClick={() => irASeccion(clave)}
+                />
+              ))}
             </div>
           </div>
         </nav>
@@ -974,7 +1016,7 @@ export default function PanelControl() {
             <div className="hidden sm:flex items-center text-sm font-medium text-slate-500">
               <span className="text-slate-500 cursor-default">{idioma === 'es' ? 'Administración' : 'Administration'}</span>
               <span className="mx-2 text-slate-300">/</span>
-              <span className="text-slate-900 font-semibold">{tabActiva === 'historial-notificaciones' ? (idioma === 'es' ? 'Centro de Notificaciones' : 'Notifications Center') : (idioma === 'es' ? 'Equipo & Especialidades' : 'Team & Specialties')}</span>
+              <span className="text-slate-900 font-semibold">{SECCIONES[seccionActiva][idioma] ?? SECCIONES[seccionActiva].es}</span>
             </div>
           </div>
           <div className="flex items-center gap-4 sm:gap-6">
@@ -1348,14 +1390,20 @@ export default function PanelControl() {
                   </div>
                 )}
               </div>
-            ) : tabActiva === 'historial-notificaciones' ? (
+            ) : seccionActiva === 'qrs' ? (
+              <GeneradorQR
+                idioma={idioma}
+                isOffline={isOffline}
+                onNotificar={(alerta) => lanzarToast(alerta, 'info_local')}
+              />
+            ) : seccionActiva === 'notificaciones' ? (
               <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
                 <div className="flex items-center justify-between">
                   <div>
                     <h1 className="text-3xl lg:text-4xl font-bold tracking-tight text-slate-900">{idioma === 'es' ? 'Centro de Notificaciones' : 'Notifications Center'}</h1>
                     <p className="mt-2 text-base text-slate-500">{idioma === 'es' ? 'Registro general de eventos, alertas y notificaciones del sistema.' : 'General log of system events, alerts, and notifications.'}</p>
                   </div>
-                  <button onClick={() => setTabActiva('tecnicos')} className="group relative inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-600 to-cyan-400 px-6 py-2.5 text-sm font-semibold text-white shadow-md shadow-cyan-500/10 transition-all duration-300 hover:-translate-y-0.5 hover:shadow-cyan-500/20 active:scale-[0.98] overflow-hidden shrink-0">
+                  <button onClick={() => irASeccion('equipo')} className="group relative inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-600 to-cyan-400 px-6 py-2.5 text-sm font-semibold text-white shadow-md shadow-cyan-500/10 transition-all duration-300 hover:-translate-y-0.5 hover:shadow-cyan-500/20 active:scale-[0.98] overflow-hidden shrink-0">
                     <div className="absolute inset-0 translate-x-[-100%] bg-gradient-to-r from-transparent via-white/20 to-transparent transition-transform duration-700 group-hover:translate-x-[100%] group-active:translate-x-[100%]" />
                     <span className="relative z-10 flex items-center gap-2"><XCircle className="h-4.5 w-4.5" /> {idioma === 'es' ? 'Volver al Panel' : 'Back to Dashboard'}</span>
                   </button>
