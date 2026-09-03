@@ -1,0 +1,13 @@
+# Normalización de fin de línea: el repositorio almacena siempre LF y cada
+# estación de trabajo materializa el formato nativo de su sistema operativo.
+# Evita diffs de ruido entre entornos Windows, macOS y Linux.
+* text=auto eol=lf
+
+# Activos binarios: nunca deben ser normalizados.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary

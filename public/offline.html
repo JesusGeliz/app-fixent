@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#020617" />
+  <title>Fixent - Conexión Perdida</title>
+  <style>
+    body { 
+      margin: 0; padding: 0; background-color: #0F172A; color: #F8FAFC; 
+      font-family: system-ui, -apple-system, sans-serif; 
+      display: flex; flex-direction: column; align-items: center; justify-content: center; 
+      height: 100vh; text-align: center; 
+      background-image: radial-gradient(circle at bottom right, rgba(6,182,212,0.15), transparent 60%);
+    }
+    svg { width: 90px; height: 90px; margin-bottom: 24px; filter: drop-shadow(0 4px 10px rgba(0,0,0,0.5)); }
+    h1 { font-size: 28px; margin: 0 0 12px 0; color: #ffffff; letter-spacing: -0.5px; }
+    p { font-size: 15px; color: #94A3B8; max-width: 420px; margin: 0 0 32px 0; line-height: 1.6; padding: 0 20px; }
+    button { 
+      background: linear-gradient(to right, #0891b2, #22d3ee); color: white; border: none; 
+      padding: 14px 28px; border-radius: 12px; font-size: 15px; font-weight: bold; cursor: pointer; 
+      box-shadow: 0 4px 12px rgba(6, 182, 212, 0.2); transition: all 0.2s; 
+    }
+    button:hover { box-shadow: 0 6px 16px rgba(6, 182, 212, 0.3); transform: translateY(-2px); }
+    button:active { transform: scale(0.96); }
+    .badge { border: 1px solid #164e63; background: rgba(8, 145, 178, 0.1); color: #22d3ee; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: bold; margin-bottom: 20px; text-transform: uppercase; letter-spacing: 1px; }
+  </style>
+</head>
+<body>
+  <div class="badge">Modo Offline Activo</div>
+  <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="gradFixent" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop stopColor="#0891b2" offset="0%" />
+        <stop stopColor="#22d3ee" offset="100%" />
+      </linearGradient>
+      <mask id="maskFixent">
+        <rect width="24" height="24" fill="white" />
+        <line x1="-2" y1="13" x2="26" y2="4" stroke="black" strokeWidth="3.2" strokeLinecap="square" />
+        <line x1="-2" y1="20" x2="26" y2="11" stroke="black" strokeWidth="3.2" strokeLinecap="square" />
+      </mask>
+    </defs>
+    <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" fill="url(#gradFixent)" mask="url(#maskFixent)" />
+  </svg>
+  <h1>Conexión Interrumpida</h1>
+  <p>La plataforma Fixent requiere acceso a la red para sincronizar la matriz operativa y validar credenciales. Verifique su conexión a internet.</p>
+  <button onclick="window.location.reload()">Reintentar Conexión</button>
+</body>
+</html>
