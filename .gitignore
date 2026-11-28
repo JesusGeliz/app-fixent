@@ -24,3 +24,10 @@ dist-ssr
 *.sw?
 
 .vercel
+.env*
+
+# Claves de Firebase Admin (cuentas de servicio): nunca en el repositorio.
+# Los scripts usan credenciales guardadas fuera del proyecto.
+*-adminsdk-*.json
+*service-account*.json
+*serviceAccount*.json

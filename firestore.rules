@@ -1,0 +1,1090 @@
+rules_version = '2';
+
+// ============================================================================
+// FIXENT — REGLAS DE SEGURIDAD DE FIRESTORE
+// Nexus Dynamics · Control de acceso por sesión, cuenta e inquilino
+//
+// Principio (DOC2 Parte B): toda validación de frontera ocurre en el servidor.
+// Las guardas de la interfaz son ergonomía; este archivo es la frontera real.
+//
+// Un documento operativo pertenece a una cuenta (`idCuenta`). Sin ese campo
+// no hay lectura ni escritura: así una cuenta nueva nace virgen y no ve
+// residuos de otra organización en el mismo proyecto Firebase.
+// ============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function autenticado() {
+      return request.auth != null;
+    }
+
+    function perfil() {
+      return get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data;
+    }
+
+    function tienePerfil() {
+      return autenticado()
+        && exists(/databases/$(database)/documents/usuarios/$(request.auth.uid));
+    }
+
+    function idCuentaSesion() {
+      return perfil().idCuenta;
+    }
+
+    function mismaCuenta(idCuenta) {
+      return tienePerfil() && idCuentaSesion() == idCuenta;
+    }
+
+    function esAdminDeCuenta() {
+      return tienePerfil() && perfil().rol in ['administrador', 'socio'];
+    }
+
+    // Dos niveles de administración (Plan RD-0xx). «Administrador principal» es el rol guardado
+    // como 'socio' (código histórico: así se evita migrar las cuentas existentes); «Administrador»
+    // es 'administrador'. Solo el principal configura la empresa y nombra o retira administradores.
+    function esPrincipalDeCuenta() {
+      return tienePerfil() && perfil().rol == 'socio';
+    }
+
+    function esRolAdministrativo(rol) {
+      return rol in ['administrador', 'socio'];
+    }
+
+    function esTecnicoDeCuenta() {
+      return tienePerfil() && perfil().rol == 'tecnico';
+    }
+
+    function esOperadorDeCuenta() {
+      return tienePerfil() && perfil().rol in ['administrador', 'socio', 'tecnico', 'empleado'];
+    }
+
+    // RN-201 y RN-302: ¿`idEspecialidad` es una de las especialidades del técnico (`tecnico` = su ficha)?
+    // Un técnico tiene hasta 5 en `ID_Especialidades`; las fichas anteriores guardan una sola en
+    // `ID_Especialidad` (la principal), que se sigue aceptando. Sin categoría no hay coincidencia.
+    function tecnicoCubre(tecnico, idEspecialidad) {
+      return idEspecialidad != null
+        && (tecnico.get('ID_Especialidad', null) == idEspecialidad
+            || idEspecialidad in tecnico.get('ID_Especialidades', []));
+    }
+
+    // Un usuario no puede reescribir su propio rol ni su cuenta: evita la
+    // escalada de privilegios y el salto entre inquilinos.
+    function sinEscalarPrivilegios() {
+      return request.resource.data.idCuenta == resource.data.idCuenta
+        && request.resource.data.get('rol', null) == resource.data.get('rol', null);
+    }
+
+    // Preferencias de interfaz de la propia persona (RD-034/RD-035): «Animaciones» es un booleano y la
+    // hora de su última visita un entero (milisegundos). Cualquier otro tipo se rechaza.
+    function preferenciasDePerfilValidas() {
+      return request.resource.data.get('animaciones', true) is bool
+        && request.resource.data.get('ultimaVisita', 0) is int;
+    }
+
+    function esTexto(campo, maximo) {
+      return request.resource.data[campo] is string
+        && request.resource.data[campo].size() > 0
+        && request.resource.data[campo].size() <= maximo;
+    }
+
+    // =============================================================== CUENTAS
+    match /cuentas/{idCuenta} {
+      allow get: if autenticado() && (
+        request.auth.uid == idCuenta
+        || (tienePerfil() && idCuentaSesion() == idCuenta)
+      );
+      allow list: if false;
+      allow create: if autenticado()
+        && request.auth.uid == idCuenta
+        && request.resource.data.uidFundador == request.auth.uid
+        && esTexto('nombreEmpresa', 80);
+      // Configuración de la empresa: solo el administrador principal (o el fundador).
+      allow update: if autenticado() && (
+        request.auth.uid == idCuenta
+        || (mismaCuenta(idCuenta) && esPrincipalDeCuenta())
+      ) && configuracionCuentaValida();
+      // Cualquier administrador avanza la numeración (TK-, QR-, TEC-…) al crear o numerar
+      // registros: solo puede tocar los contadores, nunca la configuración.
+      allow update: if mismaCuenta(idCuenta) && esAdminDeCuenta()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['contadores'])
+        && contadoresValidos();
+      allow delete: if false;
+
+      // Configuración de la empresa (pantalla Configuración). Campos cerrados y validados:
+      // el logo es una imagen pequeña guardada en el propio documento (sin Storage en Spark).
+      function configuracionCuentaValida() {
+        let d = request.resource.data;
+        return d.diff(resource.data).affectedKeys()
+            .hasOnly(['nombreEmpresa', 'emailAdmin', 'uidFundador', 'fechaCreacion',
+                      'etiquetaMostrarEmpresa', 'etiquetaLogo', 'slaBaseHoras',
+                      'autoAsignacion', 'saludSinAsignarMin', 'serviciosEnCampo', 'toleranciaPuntualidadMin',
+                      'limiteCargaTecnico', 'pasosOmitidos', 'contadores'])
+          && (!('uidFundador' in resource.data) || d.uidFundador == resource.data.uidFundador)
+          && esTexto('nombreEmpresa', 80)
+          && d.get('etiquetaMostrarEmpresa', false) is bool
+          && (d.get('etiquetaLogo', null) == null
+              || (d.etiquetaLogo is string
+                  && d.etiquetaLogo.size() <= 60000
+                  && d.etiquetaLogo.matches('data:image/(png|jpeg|webp);base64,.*')))
+          && d.get('slaBaseHoras', 24) in [2, 4, 12, 24, 48]
+          && d.get('autoAsignacion', true) is bool
+          && d.get('serviciosEnCampo', false) is bool
+          && d.get('saludSinAsignarMin', 60) in [30, 60, 120, 240]
+          && d.get('toleranciaPuntualidadMin', 15) in [15, 30, 60]
+          && d.get('limiteCargaTecnico', 8) in [4, 6, 8, 10, 15, 20]
+          && pasosOmitidosValidos(d.get('pasosOmitidos', []))
+          && contadoresValidos();
+      }
+
+      // Pasos opcionales de «Puesta en marcha» que la administración descartó (RD-106): lista corta y solo con claves conocidas.
+      function pasosOmitidosValidos(lista) {
+        return lista is list && lista.size() <= 4 && lista.toSet().hasOnly(['sedeBase']);
+      }
+
+      // Numeración consecutiva por empresa (TK-000123, QR-0001): cada contador solo puede
+      // avanzar de uno en uno. Los documentos toman su número del contador en la misma
+      // transacción (ver `numeracionValida` en tickets y Ubicaciones_QR): sin saltos ni repetidos.
+      function contadoresValidos() {
+        let nuevo = request.resource.data.get('contadores', {});
+        let viejo = resource.data.get('contadores', {});
+        return nuevo is map
+          && nuevo.keys().hasOnly(['TK', 'QR', 'TEC', 'EMP', 'SOC', 'ESP'])
+          && avanzaComoMucho(nuevo, viejo, 'TK')
+          && avanzaComoMucho(nuevo, viejo, 'QR')
+          && avanzaComoMucho(nuevo, viejo, 'TEC')
+          && avanzaComoMucho(nuevo, viejo, 'EMP')
+          && avanzaComoMucho(nuevo, viejo, 'SOC')
+          && avanzaComoMucho(nuevo, viejo, 'ESP');
+      }
+
+      function avanzaComoMucho(nuevo, viejo, clave) {
+        return nuevo.get(clave, 0) in [viejo.get(clave, 0), viejo.get(clave, 0) + 1];
+      }
+    }
+
+    // ============================================================== USUARIOS
+    match /usuarios/{uid} {
+      allow get: if autenticado() && (
+        request.auth.uid == uid
+        || (tienePerfil() && resource.data.idCuenta == idCuentaSesion())
+      );
+      // Un administrador lista las cuentas de acceso de SU empresa (consulta con idCuenta): Inicio cuenta
+      // cuántos técnicos están en jornada, en pausa o fuera de jornada (RD-038). Nadie más enumera usuarios.
+      allow list: if esAdminDeCuenta() && resource.data.idCuenta == idCuentaSesion();
+      allow create: if autenticado() && (
+        (request.auth.uid == uid
+          && request.resource.data.idCuenta == request.auth.uid
+          && request.resource.data.rol == 'socio')
+        // TRANSITORIO (plan Spark): el alta desde el navegador. Retirar al
+        // desplegar la función `invitarPersonal`.
+        // Un administrador da de alta técnicos y empleados; solo el principal nombra administradores
+        // (nadie crea otro principal desde aquí: el principal es quien fundó la empresa).
+        || (esAdminDeCuenta() && request.resource.data.idCuenta == idCuentaSesion()
+            && (request.resource.data.get('rol', null) in ['tecnico', 'empleado']
+                || (request.resource.data.get('rol', null) == 'administrador' && esPrincipalDeCuenta())))
+      );
+      allow update: if autenticado() && (
+        (request.auth.uid == uid && sinEscalarPrivilegios() && preferenciasDePerfilValidas())
+        // Un administrador edita a técnicos y empleados sin poder ascenderlos; las cuentas
+        // administrativas solo las edita el principal, sin cambiar su rol, y nadie se
+        // modifica a sí mismo por esta vía (evita quedarse sin principal).
+        || (esAdminDeCuenta()
+          && request.auth.uid != uid
+          && resource.data.idCuenta == idCuentaSesion()
+          && request.resource.data.idCuenta == resource.data.idCuenta
+          && (esRolAdministrativo(resource.data.get('rol', null))
+                ? (esPrincipalDeCuenta() && request.resource.data.get('rol', null) == resource.data.get('rol', null))
+                : !esRolAdministrativo(request.resource.data.get('rol', null))))
+      );
+      allow delete: if false;
+    }
+
+    // =========================================================== UBICACIONES_QR
+    match /Ubicaciones_QR/{idQR} {
+      function ubicacionValida() {
+        return esTexto('ID_QR', 36)
+          && esTexto('Sede', 40)
+          && esTexto('Piso', 40)
+          && esTexto('Zona', 60)
+          && esTexto('Equipo', 80)
+          && request.resource.data.Estado_Configuracion is bool
+          && request.resource.data.ID_QR == idQR
+          && request.resource.data.idCuenta == idCuentaSesion()
+          && especialidadDeEtiquetaValida();
+      }
+
+      // RN-201: especialidad por defecto de la etiqueta (opcional). Si existe, debe ser una
+      // especialidad de la misma empresa y el nombre guardado debe ser el real: el reporte
+      // público la hereda sin poder leer la matriz.
+      function especialidadDeEtiquetaValida() {
+        let d = request.resource.data;
+        return (d.get('ID_Especialidad', null) == null && d.get('Especialidad_Nombre', null) == null)
+          || (d.ID_Especialidad is string && d.ID_Especialidad.size() > 0 && d.ID_Especialidad.size() <= 40
+              && get(/databases/$(database)/documents/matriz_especialidades/$(d.ID_Especialidad)).data.idCuenta == idCuentaSesion()
+              && d.get('Especialidad_Nombre', null)
+                   == get(/databases/$(database)/documents/matriz_especialidades/$(d.ID_Especialidad)).data.nombre);
+      }
+
+      // Lectura puntual pública: HU-01 exige resolver una etiqueta escaneada
+      // sin cuenta. Se concede `get` y se niega `list` para no enumerar el
+      // inventario de infraestructura.
+      allow get: if true;
+      allow list: if esOperadorDeCuenta() && resource.data.idCuenta == idCuentaSesion();
+
+      // Número consecutivo de la etiqueta (QR-0001): solo se asigna una vez, con el contador
+      // de la empresa avanzando exactamente uno en la misma transacción.
+      function numeracionQRValida() {
+        let cuenta = /databases/$(database)/documents/cuentas/$(idCuentaSesion());
+        let n = request.resource.data.get('Numero', null);
+        return n is int
+          && n == getAfter(cuenta).data.contadores.QR
+          && n == get(cuenta).data.get('contadores', {}).get('QR', 0) + 1;
+      }
+
+      allow create: if esAdminDeCuenta() && ubicacionValida()
+        && (!('Numero' in request.resource.data) || numeracionQRValida());
+      // Solo se corrigen los datos de ubicación; el identificador y la cuenta son inmutables.
+      // Etiquetas anteriores a la numeración reciben su número una sola vez.
+      allow update: if esAdminDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && !('Numero' in resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['Numero'])
+        && numeracionQRValida();
+      allow update: if esAdminDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && ubicacionValida()
+        && request.resource.data.get('Numero', null) == resource.data.get('Numero', null)
+        && request.resource.data.ID_QR == resource.data.ID_QR
+        && request.resource.data.idCuenta == resource.data.idCuenta
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['Sede', 'Piso', 'Zona', 'Equipo', 'ID_Especialidad', 'Especialidad_Nombre', 'Actualizado_En']);
+      // RN-101: una etiqueta con reporte activo no se puede eliminar.
+      allow delete: if esAdminDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && !exists(/databases/$(database)/documents/tickets_activos/$(idQR));
+    }
+
+    // =============================================================== TECNICOS
+    match /tecnicos/{idTecnico} {
+      allow read: if esOperadorDeCuenta() && resource.data.idCuenta == idCuentaSesion();
+      // TRANSITORIO (plan Spark): alta desde el navegador. Con Blaze, el alta la
+      // ejecuta la Cloud Function `invitarPersonal` (Admin SDK ignora estas
+      // reglas) y esta línea pasa a `allow create: if false;`.
+      allow create: if esAdminDeCuenta() && request.resource.data.idCuenta == idCuentaSesion()
+        && !('Numero' in request.resource.data)
+        && especialidadDePersonalValida()
+        && sedeBaseDePersonalValida()
+        && altaDePersonalPermitida();
+      allow update: if esAdminDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && request.resource.data.idCuenta == resource.data.idCuenta
+        && request.resource.data.get('Numero', null) == resource.data.get('Numero', null)
+        && especialidadDePersonalValida()
+        && sedeBaseDePersonalValida()
+        && edicionDePersonalPermitida();
+      // Número consecutivo por tipo (TEC-001, EMP-001, SOC-001): una sola vez, con el contador
+      // de la empresa avanzando exactamente uno en la misma transacción.
+      allow update: if esAdminDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && !('Numero' in resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['Numero'])
+        && numeracionPersonalValida();
+
+      function numeracionPersonalValida() {
+        let cuenta = /databases/$(database)/documents/cuentas/$(idCuentaSesion());
+        let rol = resource.data.get('rol', 'tecnico');
+        // Los dos niveles de administración comparten el contador histórico 'SOC' (se muestran ADM-001).
+        let clave = rol == 'empleado' ? 'EMP' : (esRolAdministrativo(rol) ? 'SOC' : 'TEC');
+        let n = request.resource.data.get('Numero', null);
+        return n is int
+          && n == getAfter(cuenta).data.contadores[clave]
+          && n == get(cuenta).data.get('contadores', {}).get(clave, 0) + 1;
+      }
+      allow delete: if esAdminDeCuenta() && resource.data.idCuenta == idCuentaSesion()
+        && (!esRolAdministrativo(resource.data.get('rol', 'tecnico')) || esPrincipalDeCuenta());
+
+      // Altas: un administrador registra técnicos y empleados; solo el principal registra
+      // administradores y nadie registra otro principal.
+      function altaDePersonalPermitida() {
+        let rol = request.resource.data.get('rol', 'tecnico');
+        return !esRolAdministrativo(rol) || (rol == 'administrador' && esPrincipalDeCuenta());
+      }
+
+      // Ediciones: las cuentas administrativas solo las edita el principal y sin cambiar su
+      // rol; el resto, cualquier administrador sin poder ascender a nadie.
+      function edicionDePersonalPermitida() {
+        let actual = resource.data.get('rol', 'tecnico');
+        let nuevo = request.resource.data.get('rol', 'tecnico');
+        return esRolAdministrativo(actual)
+          ? (esPrincipalDeCuenta() && nuevo == actual)
+          : !esRolAdministrativo(nuevo);
+      }
+
+      // RN-201: el técnico se enlaza a sus especialidades por ID (no por nombre). Es opcional: sin ninguna,
+      // no recibe asignación automática y solo trabaja lo que se le asigne a mano (con descargo SST).
+      // «General» es una especialidad como las demás (existe en la matriz y se enlaza por ID).
+      // `ID_Especialidades` es una lista de hasta 5 especialidades de la misma empresa (la primera es la
+      // principal) y `ID_Especialidad` repite esa primera: las fichas anteriores solo tenían esta última.
+      function especialidadDePersonalValida() {
+        let d = request.resource.data;
+        let ids = d.get('ID_Especialidades', []);
+        return ids is list
+          && ids.size() <= 5
+          && (ids.size() == 0
+              ? (d.get('ID_Especialidad', null) == null || especialidadEnLista([d.ID_Especialidad], 0))
+              : (d.get('ID_Especialidad', null) == ids[0]
+                 && especialidadEnLista(ids, 0) && especialidadEnLista(ids, 1) && especialidadEnLista(ids, 2)
+                 && especialidadEnLista(ids, 3) && especialidadEnLista(ids, 4)));
+      }
+
+      // Sede base (RD-104): la sede donde trabaja habitualmente el técnico; la asignación automática la usa para dar los tickets
+      // de esa sede primero a quien trabaja en ella. Es opcional: sin el campo, o vacío, cuenta como de todas las sedes.
+      // Es texto libre de hasta 40 caracteres, como la sede de una etiqueta; las reglas no pueden comprobar que exista una
+      // etiqueta con esa sede, así que la pantalla la ofrece de una lista y el motor compara sin tildes ni mayúsculas.
+      function sedeBaseDePersonalValida() {
+        let sede = request.resource.data.get('sedeBase', '');
+        return sede is string && sede.size() <= 40;
+      }
+
+      // La posición `i` de la lista (si existe) es el ID de una especialidad de la empresa de la sesión.
+      function especialidadEnLista(ids, i) {
+        return ids.size() <= i
+          || (ids[i] is string && ids[i].size() > 0 && ids[i].size() <= 40
+              && get(/databases/$(database)/documents/matriz_especialidades/$(ids[i])).data.idCuenta == idCuentaSesion());
+      }
+    }
+
+    // ================================================ MATRIZ_ESPECIALIDADES
+    match /matriz_especialidades/{idEspecialidad} {
+      allow read: if esOperadorDeCuenta() && resource.data.idCuenta == idCuentaSesion();
+      allow create: if esAdminDeCuenta() && request.resource.data.idCuenta == idCuentaSesion()
+        && !('Numero' in request.resource.data);
+      allow update: if esAdminDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && request.resource.data.idCuenta == resource.data.idCuenta
+        && request.resource.data.get('Numero', null) == resource.data.get('Numero', null);
+      // Número consecutivo de la especialidad (ESP-001): una sola vez, contador +1 atómico.
+      allow update: if esAdminDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && !('Numero' in resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['Numero'])
+        && request.resource.data.get('Numero', null) is int
+        && request.resource.data.Numero == getAfter(/databases/$(database)/documents/cuentas/$(idCuentaSesion())).data.contadores.ESP
+        && request.resource.data.Numero == get(/databases/$(database)/documents/cuentas/$(idCuentaSesion())).data.get('contadores', {}).get('ESP', 0) + 1;
+      allow delete: if esAdminDeCuenta() && resource.data.idCuenta == idCuentaSesion();
+    }
+
+    // ========================================================= NOTIFICACIONES
+    // Bandeja de hechos de la operación que ve la empresa. La crea la administración (el motor de
+    // asignación corre en su sesión) con una forma cerrada; cualquier operador de la cuenta puede
+    // marcarla leída, posponerla o expandirla, pero nadie reescribe su contenido. Las
+    // confirmaciones de cada acción («Guardado») son avisos locales y no llegan aquí.
+    match /notificaciones/{idNotificacion} {
+      function textoBilingue(texto, maximo) {
+        return texto is map
+          && texto.keys().hasOnly(['es', 'en'])
+          && texto.keys().hasAll(['es', 'en'])
+          && texto.es is string && texto.en is string
+          && texto.es.size() > 0 && texto.es.size() <= maximo
+          && texto.en.size() > 0 && texto.en.size() <= maximo;
+      }
+
+      function notificacionNuevaValida(d) {
+        return d.keys().hasOnly(['tipo', 'titulo', 'mensaje', 'leido', 'snoozed', 'expandido', 'timestamp', 'idCuenta'])
+          && d.keys().hasAll(['tipo', 'titulo', 'mensaje', 'leido', 'snoozed', 'expandido', 'timestamp', 'idCuenta'])
+          && d.idCuenta == idCuentaSesion()
+          && d.tipo in ['sistema', 'alerta', 'operacion', 'seguridad', 'red']
+          && textoBilingue(d.titulo, 120)
+          && textoBilingue(d.mensaje, 400)
+          && d.leido == false && d.snoozed == false && d.expandido == false
+          && d.timestamp is number
+          && d.timestamp >= request.time.toMillis() - 86400000
+          && d.timestamp <= request.time.toMillis() + 86400000;
+      }
+
+      function estadoDeLecturaValido(d) {
+        return d.get('leido', false) is bool
+          && d.get('snoozed', false) is bool
+          && d.get('expandido', false) is bool
+          && (d.get('snoozeUntil', null) == null || d.get('snoozeUntil', null) is number)
+          && d.get('timestamp', 0) is number;
+      }
+
+      // Leer un identificador que aún no existe es válido: así la sesión comprueba, antes de crear
+      // una alerta de identificador fijo, si otra sesión ya la registró.
+      allow get: if esOperadorDeCuenta() && (resource == null || resource.data.idCuenta == idCuentaSesion());
+      allow list: if esOperadorDeCuenta() && resource.data.idCuenta == idCuentaSesion();
+      allow create: if esAdminDeCuenta() && notificacionNuevaValida(request.resource.data);
+      allow update: if esOperadorDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['leido', 'snoozed', 'snoozeUntil', 'expandido', 'timestamp'])
+        && estadoDeLecturaValido(request.resource.data);
+      allow delete: if esAdminDeCuenta() && resource.data.idCuenta == idCuentaSesion();
+    }
+
+    // ====================================================== REGISTROS_TURNO
+    match /registros_turno/{idRegistro} {
+      // Forma cerrada (RD-112): quién cambió su turno, con qué rol, a qué estado y cuándo. Antes cualquier operador podía
+      // escribir aquí documentos de cualquier forma y tamaño. La hora la manda el dispositivo (como en las notificaciones), por
+      // eso solo se admite dentro de un día de la del servidor; nada en la aplicación lee todavía este registro.
+      function registroTurnoValido(d) {
+        return d.keys().hasOnly(['usuario', 'rol', 'accion', 'timestamp', 'idCuenta'])
+          && d.keys().hasAll(['usuario', 'rol', 'accion', 'timestamp', 'idCuenta'])
+          && d.usuario is string && d.usuario.size() > 0 && d.usuario.size() <= 120
+          && d.rol in ['socio', 'administrador', 'tecnico', 'empleado']
+          && d.accion in ['activo', 'pausado', 'inactivo']
+          && d.timestamp is number
+          && d.timestamp >= request.time.toMillis() - 86400000
+          && d.timestamp <= request.time.toMillis() + 86400000;
+      }
+
+      allow read: if esAdminDeCuenta() && resource.data.idCuenta == idCuentaSesion();
+      allow create: if esOperadorDeCuenta() && request.resource.data.idCuenta == idCuentaSesion()
+        && registroTurnoValido(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // ================================================================ TICKETS
+    // Captura pública (HU-01): el actor de campo no tiene sesión. El servidor
+    // valida la frontera: campos cerrados, inquilino heredado de la etiqueta,
+    // sello de tiempo del servidor (RN-401) y cerrojo atómico (RN-101).
+    match /tickets/{idTicket} {
+      function ubicacionDeTicket(idQR) {
+        return get(/databases/$(database)/documents/Ubicaciones_QR/$(idQR)).data;
+      }
+
+      // El impacto lo decide la administración, no quien reporta (si no, todo sería «Crítico»): todo
+      // reporte nace como «Medio». Solo un administrador puede declararlo distinto al registrar un
+      // reporte MANUAL; después, solo un administrador lo cambia (impactoAdminValido).
+      function impactoInicialValido(d) {
+        return d.Impacto == 'Medio'
+          || (d.Impacto in ['Bajo', 'Alto', 'Crítico'] && d.Origen == 'MANUAL' && esAdminDeCuenta());
+      }
+
+      function reporteQRValido() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['ID_Ticket', 'Titulo_Autogenerado', 'Estado', 'Impacto', 'ID_QR',
+                                 'Descripcion', 'Reportante_Nombre', 'Origen', 'idCuenta', 'Creado_En',
+                                 'ID_Categoria_Falla', 'Categoria_Nombre'])
+          && d.keys().hasAll(['ID_Ticket', 'Titulo_Autogenerado', 'Estado', 'Impacto', 'ID_QR',
+                              'Descripcion', 'Origen', 'idCuenta', 'Creado_En'])
+          && d.ID_Ticket == idTicket
+          && d.Estado == 'Abierto'
+          // QR_PUBLICO: cualquier persona con la etiqueta. MANUAL: un operador con sesión de la misma
+          // empresa (módulo «Nuevo Reporte»); nunca puede declararse MANUAL sin sesión.
+          && (d.Origen == 'QR_PUBLICO'
+              || (d.Origen == 'MANUAL' && esOperadorDeCuenta() && d.idCuenta == idCuentaSesion()))
+          && impactoInicialValido(d)
+          && d.Titulo_Autogenerado is string && d.Titulo_Autogenerado.size() <= 200
+          && d.Descripcion is string && d.Descripcion.size() >= 10 && d.Descripcion.size() <= 500
+          && (!('Reportante_Nombre' in d)
+              || (d.Reportante_Nombre is string && d.Reportante_Nombre.size() <= 80))
+          && d.Creado_En == request.time
+          && d.ID_QR is string && d.ID_QR.size() <= 36
+          && ubicacionDeTicket(d.ID_QR).idCuenta == d.idCuenta
+          && ubicacionDeTicket(d.ID_QR).Estado_Configuracion == true
+          // RN-201: la categoría de la falla es la de la etiqueta; no se puede falsear ni omitir.
+          && d.get('ID_Categoria_Falla', null) == ubicacionDeTicket(d.ID_QR).get('ID_Especialidad', null)
+          && d.get('Categoria_Nombre', null) == ubicacionDeTicket(d.ID_QR).get('Especialidad_Nombre', null)
+          && existsAfter(/databases/$(database)/documents/tickets_activos/$(d.ID_QR))
+          && getAfter(/databases/$(database)/documents/tickets_activos/$(d.ID_QR)).data.ID_Ticket == idTicket;
+      }
+
+      // Reporte MANUAL sin etiqueta (módulo «Nuevo Reporte»): quien detecta la falla indica la ubicación
+      // a mano (sede, piso y zona). No hay etiqueta, así que no hay cerrojo RN-101: la interfaz avisa de
+      // un posible duplicado pero no lo impide. Solo un operador con sesión de la misma empresa.
+      function reporteManualValido() {
+        let d = request.resource.data;
+        let u = d.get('Ubicacion_Manual', null);
+        return d.keys().hasOnly(['ID_Ticket', 'Titulo_Autogenerado', 'Estado', 'Impacto', 'Descripcion',
+                                 'Reportante_Nombre', 'Origen', 'idCuenta', 'Creado_En',
+                                 'ID_Categoria_Falla', 'Categoria_Nombre', 'Ubicacion_Manual'])
+          && d.keys().hasAll(['ID_Ticket', 'Titulo_Autogenerado', 'Estado', 'Impacto', 'Descripcion',
+                              'Origen', 'idCuenta', 'Creado_En', 'Ubicacion_Manual'])
+          && d.ID_Ticket == idTicket
+          && d.Estado == 'Abierto'
+          && d.Origen == 'MANUAL'
+          && esOperadorDeCuenta()
+          && d.idCuenta == idCuentaSesion()
+          && impactoInicialValido(d)
+          && d.Titulo_Autogenerado is string && d.Titulo_Autogenerado.size() <= 200
+          && d.Descripcion is string && d.Descripcion.size() >= 10 && d.Descripcion.size() <= 500
+          && (!('Reportante_Nombre' in d)
+              || (d.Reportante_Nombre is string && d.Reportante_Nombre.size() <= 80))
+          && d.Creado_En == request.time
+          && u is map
+          && u.keys().hasOnly(['Sede', 'Piso', 'Zona', 'Equipo'])
+          && u.keys().hasAll(['Sede', 'Piso', 'Zona'])
+          && u.Sede is string && u.Sede.size() > 0 && u.Sede.size() <= 40
+          && u.Piso is string && u.Piso.size() > 0 && u.Piso.size() <= 40
+          && u.Zona is string && u.Zona.size() > 0 && u.Zona.size() <= 60
+          && (!('Equipo' in u) || (u.Equipo is string && u.Equipo.size() > 0 && u.Equipo.size() <= 80))
+          // RN-201: la categoría es opcional; si se indica, es una especialidad real de la empresa.
+          && ((d.get('ID_Categoria_Falla', null) == null && d.get('Categoria_Nombre', null) == null)
+              || (d.get('ID_Categoria_Falla', null) is string
+                  && get(/databases/$(database)/documents/matriz_especialidades/$(d.ID_Categoria_Falla)).data.idCuenta == d.idCuenta
+                  && d.get('Categoria_Nombre', null)
+                       == get(/databases/$(database)/documents/matriz_especialidades/$(d.ID_Categoria_Falla)).data.nombre));
+      }
+
+      // Servicio en campo (RD-083, RD-084): trabajo en las instalaciones de un cliente, sin etiqueta ni ubicación
+      // propia. Función aparte: no relaja `reporteQRValido` ni `reporteManualValido` (ninguna de las dos admite
+      // `Tipo`, `Cliente` ni `Direccion`). Lo crea solo la administración, y solo si la empresa activó «Servicios en
+      // campo» (`serviciosEnCampo` en la cuenta). Puede nacer ya asignado a un técnico activo de la empresa (asignación
+      // manual, sellada con la hora del servidor); el motor automático y la Bandeja abierta no lo tocan (ver más abajo).
+      // `Programado_Para` (opcional) va de un día atrás a un año adelante.
+      function reporteServicioCampoValido() {
+        let d = request.resource.data;
+        let cuenta = get(/databases/$(database)/documents/cuentas/$(idCuentaSesion())).data;
+        let asignado = d.keys().hasAny(['ID_Tecnico', 'Tecnico_Nombre', 'Asignado_En', 'Asignado_Por', 'Origen_Asignacion']);
+        return d.keys().hasOnly(['ID_Ticket', 'Titulo_Autogenerado', 'Estado', 'Impacto', 'Descripcion',
+                                 'Reportante_Nombre', 'Origen', 'idCuenta', 'Creado_En',
+                                 'ID_Categoria_Falla', 'Categoria_Nombre',
+                                 'Tipo', 'Cliente', 'Direccion', 'Programado_Para',
+                                 'ID_Tecnico', 'Tecnico_Nombre', 'Asignado_En', 'Asignado_Por', 'Origen_Asignacion'])
+          && d.keys().hasAll(['ID_Ticket', 'Titulo_Autogenerado', 'Estado', 'Impacto', 'Descripcion',
+                              'Origen', 'idCuenta', 'Creado_En', 'Tipo', 'Cliente', 'Direccion'])
+          && d.ID_Ticket == idTicket
+          && d.Estado == 'Abierto'
+          && d.Origen == 'MANUAL'
+          && d.Tipo == 'SERVICIO_CAMPO'
+          && esAdminDeCuenta()
+          && d.idCuenta == idCuentaSesion()
+          && cuenta.get('serviciosEnCampo', false) == true
+          && impactoInicialValido(d)
+          && d.Titulo_Autogenerado is string && d.Titulo_Autogenerado.size() <= 200
+          && d.Descripcion is string && d.Descripcion.size() >= 10 && d.Descripcion.size() <= 500
+          && (!('Reportante_Nombre' in d)
+              || (d.Reportante_Nombre is string && d.Reportante_Nombre.size() <= 80))
+          && d.Creado_En == request.time
+          && d.Cliente is string && d.Cliente.size() > 0 && d.Cliente.size() <= 80
+          && d.Direccion is string && d.Direccion.size() > 0 && d.Direccion.size() <= 160
+          && (!('Programado_Para' in d)
+              || (d.Programado_Para is timestamp
+                  && d.Programado_Para >= request.time - duration.value(1, 'd')
+                  && d.Programado_Para <= request.time + duration.value(365, 'd')))
+          // RN-201: la categoría es opcional; si se indica, es una especialidad real de la empresa.
+          && ((d.get('ID_Categoria_Falla', null) == null && d.get('Categoria_Nombre', null) == null)
+              || (d.get('ID_Categoria_Falla', null) is string
+                  && get(/databases/$(database)/documents/matriz_especialidades/$(d.ID_Categoria_Falla)).data.idCuenta == d.idCuenta
+                  && d.get('Categoria_Nombre', null)
+                       == get(/databases/$(database)/documents/matriz_especialidades/$(d.ID_Categoria_Falla)).data.nombre))
+          // Asignación opcional al crear: las cinco marcas juntas y de un técnico activo de la empresa.
+          && (!asignado
+              || (d.keys().hasAll(['ID_Tecnico', 'Tecnico_Nombre', 'Asignado_En', 'Asignado_Por', 'Origen_Asignacion'])
+                  && d.ID_Tecnico is string
+                  && get(/databases/$(database)/documents/tecnicos/$(d.ID_Tecnico)).data.idCuenta == idCuentaSesion()
+                  && get(/databases/$(database)/documents/tecnicos/$(d.ID_Tecnico)).data.get('estado', null) == 'Activo'
+                  && get(/databases/$(database)/documents/tecnicos/$(d.ID_Tecnico)).data.get('rol', 'tecnico') == 'tecnico'
+                  && d.Tecnico_Nombre is string && d.Tecnico_Nombre.size() <= 80
+                  && d.Asignado_En == request.time
+                  && d.Asignado_Por == request.auth.uid
+                  && d.Origen_Asignacion == 'MANUAL'));
+      }
+
+      function reasigna(cambios) {
+        return resource.data.get('ID_Tecnico', null) != null && 'ID_Tecnico' in cambios;
+      }
+
+      // Gestión administrativa de un ticket abierto: asignar (categoría y técnico) o
+      // cancelar con justificación. El cierre con evidencia (RN-301) llega con Storage.
+      function gestionAdminValida() {
+        let d = request.resource.data;
+        let cambios = request.resource.data.diff(resource.data).affectedKeys();
+        return resource.data.Estado == 'Abierto'
+          && cambios.hasOnly(['ID_Categoria_Falla', 'Categoria_Nombre', 'ID_Tecnico', 'Tecnico_Nombre',
+                              'Asignado_En', 'Asignado_Por', 'Origen_Asignacion', 'Estado', 'Num_Reasignaciones',
+                              'Justificacion_Cancelacion', 'Cancelado_En', 'Cancelado_Por', 'En_Camino_En'])
+          && d.Estado in ['Abierto', 'Cancelado']
+          && (d.Estado == 'Abierto'
+              || (d.Justificacion_Cancelacion is string
+                  && d.Justificacion_Cancelacion.size() >= 10
+                  && d.Justificacion_Cancelacion.size() <= 300
+                  && d.Cancelado_En == request.time
+                  && d.Cancelado_Por == request.auth.uid
+                  && (!('ID_QR' in resource.data)
+                      || !existsAfter(/databases/$(database)/documents/tickets_activos/$(resource.data.ID_QR)))))
+          && (!('Asignado_En' in cambios)
+              || (d.Asignado_En == request.time && d.Asignado_Por == request.auth.uid))
+          // Auditoría: cambiar o quitar un técnico ya asignado es una reasignación. Exige el contador
+          // de reasignaciones (+1) y su registro inmutable en auditoria_tickets, en el mismo lote.
+          && (reasigna(cambios) == ('Num_Reasignaciones' in cambios))
+          && (!reasigna(cambios)
+              || (d.Num_Reasignaciones == resource.data.get('Num_Reasignaciones', 0) + 1
+                  && existsAfter(/databases/$(database)/documents/auditoria_tickets/$(idTicket + '_' + string(d.Num_Reasignaciones)))
+                  && getAfter(/databases/$(database)/documents/auditoria_tickets/$(idTicket + '_' + string(d.Num_Reasignaciones))).data.Tipo == 'REASIGNACION'))
+          // «En camino» (RD-095) es del técnico que la marcó: la administración nunca la escribe, y reasignar el servicio
+          // o quitarle el técnico la borra (y solo eso la borra), para que el técnico nuevo no herede una salida ajena.
+          && (resource.data.get('En_Camino_En', null) == null
+              ? !('En_Camino_En' in d)
+              : reasigna(cambios) == !('En_Camino_En' in d))
+          && (!('ID_Tecnico' in cambios) || d.ID_Tecnico == null
+              || get(/databases/$(database)/documents/tecnicos/$(d.ID_Tecnico)).data.idCuenta == idCuentaSesion())
+          && (!('ID_Categoria_Falla' in cambios) || d.ID_Categoria_Falla == null
+              || get(/databases/$(database)/documents/matriz_especialidades/$(d.ID_Categoria_Falla)).data.idCuenta == idCuentaSesion())
+          // Toda asignación declara su origen. RN-201: la automática solo es válida si el técnico
+          // es activo, de la misma empresa y de la especialidad de la falla; el origen no se falsea.
+          && (!('ID_Tecnico' in cambios) || d.ID_Tecnico == null
+              || d.get('Origen_Asignacion', null) in ['AUTO', 'MANUAL'])
+          && (!('ID_Tecnico' in cambios || 'Origen_Asignacion' in cambios)
+              || d.get('Origen_Asignacion', null) != 'AUTO'
+              || asignacionAutomaticaValida());
+      }
+
+      // RN-201: asignación automática. Solo sobre tickets sin técnico y con categoría.
+      function asignacionAutomaticaValida() {
+        let d = request.resource.data;
+        let tecnico = get(/databases/$(database)/documents/tecnicos/$(d.ID_Tecnico)).data;
+        return d.ID_Tecnico is string
+          && resource.data.get('Tipo', 'INTERNO') != 'SERVICIO_CAMPO'
+          && resource.data.get('ID_Tecnico', null) == null
+          && d.get('ID_Categoria_Falla', null) != null
+          && tecnico.idCuenta == idCuentaSesion()
+          && tecnico.get('estado', 'Inactivo') == 'Activo'
+          && tecnico.get('rol', 'tecnico') == 'tecnico'
+          && tecnicoCubre(tecnico, d.ID_Categoria_Falla);
+      }
+
+      // Número consecutivo del ticket (TK-000123): una sola vez, con el contador de la
+      // empresa avanzando exactamente uno en la misma transacción. Vale en cualquier estado.
+      function numeracionValida() {
+        let cuenta = /databases/$(database)/documents/cuentas/$(idCuentaSesion());
+        let n = request.resource.data.get('Numero', null);
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['Numero'])
+          && !('Numero' in resource.data)
+          && n is int
+          && n == getAfter(cuenta).data.contadores.TK
+          && n == get(cuenta).data.get('contadores', {}).get('TK', 0) + 1;
+      }
+
+      // Prioridad (impacto): solo la administración lo cambia, también con la tarea en curso, y siempre
+      // deja un registro inmutable `{idTicket}_i{n}` en auditoria_tickets (quién, cuándo, de qué a qué).
+      // Tiene su propio contador para no competir con los eventos del técnico (`Num_Eventos`).
+      function impactoAdminValido() {
+        let d = request.resource.data;
+        let cambios = d.diff(resource.data).affectedKeys();
+        let n = resource.data.get('Num_Cambios_Impacto', 0) + 1;
+        let registro = /databases/$(database)/documents/auditoria_tickets/$(idTicket + '_i' + string(n));
+        return resource.data.Estado in ['Abierto', 'En Progreso']
+          && cambios.hasOnly(['Impacto', 'Num_Cambios_Impacto'])
+          && cambios.hasAll(['Impacto', 'Num_Cambios_Impacto'])
+          && d.Impacto in ['Bajo', 'Medio', 'Alto', 'Crítico']
+          && d.Impacto != resource.data.Impacto
+          && d.Num_Cambios_Impacto == n
+          && existsAfter(registro)
+          && getAfter(registro).data.Tipo == 'IMPACTO'
+          && getAfter(registro).data.Impacto_Anterior == resource.data.Impacto
+          && getAfter(registro).data.Impacto_Nuevo == d.Impacto;
+      }
+
+      allow create: if reporteQRValido() || reporteManualValido() || reporteServicioCampoValido();
+      allow read: if esOperadorDeCuenta() && resource.data.idCuenta == idCuentaSesion();
+      allow update: if esAdminDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && (gestionAdminValida() || numeracionValida() || impactoAdminValido());
+      // Ejecución técnica (Módulo 3): el técnico inicia su tarea (o toma una de la Bandeja Abierta)
+      // y, una vez en curso, la pausa, la bloquea con justificación o la reanuda.
+      allow update: if esTecnicoDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && (inicioTecnicoValido() || suspensionTecnicoValida() || cierreTecnicoValido() || enCaminoTecnicoValido());
+      allow delete: if false;
+
+      // RN-302 y RN-401. Un técnico activo de la misma empresa pasa un ticket de «Abierto» a
+      // «En Progreso». Si el ticket ya tenía técnico, debe ser él (no se le quita la tarea a otro);
+      // si no tenía, la toma y queda como su responsable (origen TECNICO).
+      // RN-302: salvo que la categoría de la falla coincida exactamente con una de sus especialidades,
+      // debe declarar `Asuncion_Riesgo_SST = true` y la firma queda sellada con la hora del servidor.
+      // RN-401: `Iniciado_En` es siempre la hora del servidor (nunca la del dispositivo).
+      function inicioTecnicoValido() {
+        let d = request.resource.data;
+        let cambios = d.diff(resource.data).affectedKeys();
+        let tomaDeLaBandeja = resource.data.get('ID_Tecnico', null) == null;
+        let yo = get(/databases/$(database)/documents/tecnicos/$(d.ID_Tecnico)).data;
+        let dentroDeEspecialidad = tecnicoCubre(yo, d.get('ID_Categoria_Falla', null));
+        return resource.data.Estado == 'Abierto'
+          // Un servicio en campo lo despacha la administración: no se toma de la Bandeja abierta.
+          && (!tomaDeLaBandeja || resource.data.get('Tipo', 'INTERNO') != 'SERVICIO_CAMPO')
+          && d.Estado == 'En Progreso'
+          && cambios.hasOnly(['Estado', 'Iniciado_En', 'Iniciado_Por', 'Asuncion_Riesgo_SST', 'Firma_SST_En',
+                              'ID_Tecnico', 'Tecnico_Nombre', 'Asignado_En', 'Asignado_Por', 'Origen_Asignacion'])
+          && cambios.hasAll(['Estado', 'Iniciado_En', 'Iniciado_Por'])
+          && d.Iniciado_En == request.time
+          && d.Iniciado_Por == request.auth.uid
+          && d.ID_Tecnico is string
+          && yo.uidAuth == request.auth.uid
+          && yo.get('rol', 'tecnico') == 'tecnico'
+          && yo.get('estado', null) == 'Activo'
+          && yo.idCuenta == idCuentaSesion()
+          && (tomaDeLaBandeja
+              ? (cambios.hasAll(['ID_Tecnico', 'Tecnico_Nombre', 'Asignado_En', 'Asignado_Por', 'Origen_Asignacion'])
+                 && d.Asignado_En == request.time
+                 && d.Asignado_Por == request.auth.uid
+                 && d.Origen_Asignacion == 'TECNICO'
+                 && d.Tecnico_Nombre is string && d.Tecnico_Nombre.size() <= 80)
+              : !('ID_Tecnico' in cambios || 'Tecnico_Nombre' in cambios || 'Asignado_En' in cambios
+                  || 'Asignado_Por' in cambios || 'Origen_Asignacion' in cambios))
+          && (dentroDeEspecialidad
+              ? (!('Firma_SST_En' in cambios)
+                 && (!('Asuncion_Riesgo_SST' in cambios) || d.Asuncion_Riesgo_SST == false))
+              : (d.get('Asuncion_Riesgo_SST', false) == true && d.Firma_SST_En == request.time));
+      }
+
+      // «En camino» de un servicio en campo (RD-084 f, RD-085 b3). Es el único momento nuevo de una visita: el técnico
+      // responsable, con el servicio «Abierto» (aún sin iniciar), declara que va hacia el cliente. Se marca una sola vez y la hora
+      // es la del servidor (RN-401: por eso no se admite sin conexión). No cambia el estado del ticket: deja `En_Camino_En` y
+      // avanza `Num_Eventos` (+1) con su registro inmutable `{idTicket}_e{n}` de tipo EN_CAMINO, en el mismo lote.
+      function enCaminoTecnicoValido() {
+        let d = request.resource.data;
+        let cambios = d.diff(resource.data).affectedKeys();
+        let yo = get(/databases/$(database)/documents/tecnicos/$(resource.data.ID_Tecnico)).data;
+        let n = resource.data.get('Num_Eventos', 0) + 1;
+        let registro = /databases/$(database)/documents/auditoria_tickets/$(idTicket + '_e' + string(n));
+        return resource.data.get('Tipo', 'INTERNO') == 'SERVICIO_CAMPO'
+          && resource.data.Estado == 'Abierto'
+          && resource.data.get('ID_Tecnico', null) is string
+          && resource.data.get('En_Camino_En', null) == null
+          && yo.uidAuth == request.auth.uid
+          && yo.get('estado', null) == 'Activo'
+          && yo.idCuenta == idCuentaSesion()
+          && cambios.hasOnly(['En_Camino_En', 'Num_Eventos'])
+          && d.En_Camino_En == request.time
+          && d.Num_Eventos == n
+          && existsAfter(registro)
+          && getAfter(registro).data.Tipo == 'EN_CAMINO';
+      }
+
+      // Pausas y bloqueos (Módulo 3). Solo el técnico responsable de un ticket «En Progreso» puede
+      // suspenderlo o reanudarlo; el estado del ticket no cambia (DOC2 no define estados nuevos), se
+      // marca con `Suspension_*`. Cada cambio avanza `Num_Eventos` (+1) y deja su registro inmutable
+      // `{idTicket}_e{n}` en auditoria_tickets, en el mismo lote. Las horas son las del servidor (RN-401).
+      //  · PAUSA: detención voluntaria; el motivo es de la lista y el detalle es opcional (obligatorio con «OTRO»).
+      //  · BLOQUEO: no puede avanzar por una causa externa; el detalle (10–300) es obligatorio.
+      function suspensionTecnicoValida() {
+        let d = request.resource.data;
+        let cambios = d.diff(resource.data).affectedKeys();
+        let yo = get(/databases/$(database)/documents/tecnicos/$(resource.data.ID_Tecnico)).data;
+        let n = resource.data.get('Num_Eventos', 0) + 1;
+        let registro = /databases/$(database)/documents/auditoria_tickets/$(idTicket + '_e' + string(n));
+        return resource.data.Estado == 'En Progreso'
+          && resource.data.get('ID_Tecnico', null) is string
+          && yo.uidAuth == request.auth.uid
+          && yo.get('estado', null) == 'Activo'
+          && yo.idCuenta == idCuentaSesion()
+          && cambios.hasOnly(['Suspension_Tipo', 'Suspension_Motivo', 'Suspension_Detalle',
+                              'Suspension_Desde', 'Suspension_Por', 'Num_Eventos', 'SLA_Paradas'])
+          && d.Num_Eventos == n
+          && existsAfter(registro)
+          && (resource.data.get('Suspension_Tipo', null) == null
+              ? suspensionNuevaValida(d, cambios, registro)
+              : reanudacionValida(d, registro));
+      }
+
+      function suspensionNuevaValida(d, cambios, registro) {
+        let tipo = d.get('Suspension_Tipo', null);
+        let motivo = d.get('Suspension_Motivo', null);
+        let detalle = d.get('Suspension_Detalle', null);
+        let exigeDetalle = tipo == 'BLOQUEO' || motivo == 'OTRO';
+        return cambios.hasAll(['Suspension_Tipo', 'Suspension_Motivo', 'Suspension_Desde', 'Suspension_Por', 'Num_Eventos'])
+          && !('SLA_Paradas' in cambios)
+          && (tipo == 'PAUSA'
+              ? motivo in ['DESCANSO', 'CAMBIO_TURNO', 'OTRA_URGENCIA', 'OTRO']
+              : (tipo == 'BLOQUEO'
+                 && motivo in ['FALTA_REPUESTO', 'ACCESO_RESTRINGIDO', 'ESPERA_TERCERO', 'ESPERA_APROBACION',
+                               'CONDICION_INSEGURA', 'OTRO']))
+          && (exigeDetalle
+              ? (detalle is string && detalle.size() >= 10 && detalle.size() <= 300)
+              : (detalle == null || (detalle is string && detalle.size() <= 300)))
+          && d.Suspension_Desde == request.time
+          && d.Suspension_Por == request.auth.uid
+          && getAfter(registro).data.Tipo == tipo
+          && getAfter(registro).data.Motivo_Codigo == motivo
+          && getAfter(registro).data.get('Detalle', null) == detalle;
+      }
+
+      // Cierre con evidencia (Paso 3.3, RN-301 y RN-401). Solo el técnico responsable cierra una tarea
+      // «En Progreso» que no esté pausada ni bloqueada (primero se reanuda). El cierre es un lote atómico:
+      //  · el ticket pasa a «Cerrado» con `Cerrado_En` y `Cerrado_Por` (hora del servidor y quien cierra);
+      //  · `Evidencia_Foto_Final` es obligatoria (RN-301) y apunta a una imagen que existe en ese mismo lote;
+      //  · `Causa_Falla` es opcional y de una lista cerrada;
+      //  · avanza `Num_Eventos` (+1) y deja el registro inmutable `{idTicket}_e{n}` de tipo CIERRE;
+      //  · si el ticket tiene etiqueta QR, libera el cerrojo RN-101 (`tickets_activos`) en el mismo lote.
+      // `Cerrado_Declarado_En` es la hora que marcó el dispositivo; solo se envía si el cierre se hizo sin
+      // conexión (el servidor sella `Cerrado_En` al sincronizar). Es informativa: no sustituye a RN-401.
+      function cierreTecnicoValido() {
+        let d = request.resource.data;
+        let cambios = d.diff(resource.data).affectedKeys();
+        let yo = get(/databases/$(database)/documents/tecnicos/$(resource.data.ID_Tecnico)).data;
+        let n = resource.data.get('Num_Eventos', 0) + 1;
+        let registro = /databases/$(database)/documents/auditoria_tickets/$(idTicket + '_e' + string(n));
+        return resource.data.Estado == 'En Progreso'
+          && resource.data.get('ID_Tecnico', null) is string
+          && resource.data.get('Suspension_Tipo', null) == null
+          && yo.uidAuth == request.auth.uid
+          && yo.get('estado', null) == 'Activo'
+          && yo.idCuenta == idCuentaSesion()
+          && d.Estado == 'Cerrado'
+          && cambios.hasOnly(['Estado', 'Cerrado_En', 'Cerrado_Por', 'Cerrado_Declarado_En',
+                              'Evidencia_Foto_Final', 'Causa_Falla', 'Num_Eventos'])
+          && cambios.hasAll(['Estado', 'Cerrado_En', 'Cerrado_Por', 'Evidencia_Foto_Final', 'Num_Eventos'])
+          && d.Cerrado_En == request.time
+          && d.Cerrado_Por == request.auth.uid
+          && (!('Cerrado_Declarado_En' in cambios)
+              || (d.Cerrado_Declarado_En is timestamp
+                  && d.Cerrado_Declarado_En > request.time - duration.value(3, 'd')
+                  && d.Cerrado_Declarado_En < request.time + duration.value(3, 'd')))
+          && (!('Causa_Falla' in cambios)
+              || d.Causa_Falla in ['DESGASTE_NORMAL', 'MAL_USO', 'INSTALACION_DISENO', 'FALTA_MANTENIMIENTO',
+                                   'CAUSA_EXTERNA', 'GOLPE_VANDALISMO', 'NO_DETERMINADA', 'OTRA'])
+          && evidenciaFinalValida(d)
+          && d.Num_Eventos == n
+          && existsAfter(registro)
+          && getAfter(registro).data.Tipo == 'CIERRE'
+          && getAfter(registro).data.Motivo_Codigo == d.get('Causa_Falla', 'NO_INDICADA')
+          && (!('ID_QR' in resource.data)
+              || !existsAfter(/databases/$(database)/documents/tickets_activos/$(resource.data.ID_QR)));
+      }
+
+      // RN-301: sin referencia a una evidencia no hay cierre. Con el controlador de piloto la imagen vive en
+      // `evidencias_tickets/{idTicket}` y debe crearse en el mismo lote; con el de Storage la referencia
+      // apunta al objeto subido antes (storage.rules protege el objeto, Paso 3.3 · 1D).
+      function evidenciaFinalValida(d) {
+        let ev = d.get('Evidencia_Foto_Final', null);
+        let rutaPiloto = /databases/$(database)/documents/evidencias_tickets/$(idTicket);
+        return ev is map
+          && ev.keys().hasOnly(['Controlador', 'Ruta', 'Mime', 'Bytes', 'Ancho', 'Alto'])
+          && ev.keys().hasAll(['Controlador', 'Ruta', 'Mime', 'Bytes'])
+          && ev.Controlador in ['firestore', 'storage']
+          && ev.Ruta is string && ev.Ruta.size() > 0 && ev.Ruta.size() <= 200
+          && ev.Mime in ['image/jpeg', 'image/webp']
+          && ev.Bytes is int && ev.Bytes > 0 && ev.Bytes <= 400000
+          && (!('Ancho' in ev) || (ev.Ancho is int && ev.Ancho > 0 && ev.Ancho <= 4096))
+          && (!('Alto' in ev) || (ev.Alto is int && ev.Alto > 0 && ev.Alto <= 4096))
+          && (ev.Controlador != 'firestore'
+              || (ev.Ruta == 'evidencias_tickets/' + idTicket
+                  && existsAfter(rutaPiloto)
+                  && getAfter(rutaPiloto).data.Bytes == ev.Bytes
+                  && getAfter(rutaPiloto).data.Mime == ev.Mime));
+      }
+
+      // Reanudar. Si el bloqueo era de los que detienen el reloj del SLA (espera de tercero, falta de repuesto, sin acceso,
+      // espera de aprobación: RD-110), el mismo lote guarda la parada en `SLA_Paradas.p{n}` con horas del servidor; con
+      // cualquier otra suspensión `SLA_Paradas` no puede cambiar. Estos cuatro códigos son los de `MOTIVOS_QUE_DETIENEN_SLA`
+      // en `src/utils/suspension.js` (una prueba comprueba que coincidan).
+      function reanudacionValida(d, registro) {
+        let detenia = resource.data.Suspension_Tipo == 'BLOQUEO'
+          && resource.data.Suspension_Motivo in ['ESPERA_TERCERO', 'FALTA_REPUESTO', 'ACCESO_RESTRINGIDO', 'ESPERA_APROBACION'];
+        return !('Suspension_Tipo' in d) && !('Suspension_Motivo' in d) && !('Suspension_Detalle' in d)
+          && !('Suspension_Desde' in d) && !('Suspension_Por' in d)
+          && getAfter(registro).data.Tipo == 'REANUDACION'
+          && getAfter(registro).data.Motivo_Codigo == resource.data.Suspension_Motivo
+          && (detenia ? paradaSlaValida(d) : !('SLA_Paradas' in d.diff(resource.data).affectedKeys()));
+      }
+
+      // La parada que se guarda es exactamente una, con el inicio que el servidor selló al bloquear y el fin sellado ahora: el
+      // técnico no elige ninguna de las dos horas (RN-401), y las paradas anteriores no se tocan.
+      function paradaSlaValida(d) {
+        let clave = 'p' + string(resource.data.get('Num_Eventos', 0) + 1);
+        let paradas = d.get('SLA_Paradas', null);
+        return paradas is map
+          && paradas.diff(resource.data.get('SLA_Paradas', {})).affectedKeys().hasOnly([clave])
+          && paradas.diff(resource.data.get('SLA_Paradas', {})).affectedKeys().hasAll([clave])
+          && paradas[clave] is map
+          && paradas[clave].keys().hasOnly(['Desde', 'Hasta'])
+          && paradas[clave].keys().hasAll(['Desde', 'Hasta'])
+          && paradas[clave].Desde == resource.data.Suspension_Desde
+          && paradas[clave].Hasta == request.time;
+      }
+    }
+
+    // ======================================================= AUDITORIA_TICKETS
+    // Bitácora inmutable de asignaciones, reasignaciones, cancelaciones y cambios de impacto (la escribe
+    // un administrador) y de pausas, bloqueos y reanudaciones (la escribe el técnico responsable). Siempre en el mismo
+    // lote que el cambio del ticket, y debe coincidir con el estado resultante del ticket (no se
+    // puede registrar algo distinto de lo que realmente pasó). Solo la leen los administradores.
+    match /auditoria_tickets/{idAuditoria} {
+      function auditoriaValida() {
+        let d = request.resource.data;
+        let ruta = /databases/$(database)/documents/tickets/$(d.ID_Ticket);
+        return d.keys().hasOnly(['idCuenta', 'ID_Ticket', 'Tipo', 'Actor_UID', 'Actor_Nombre', 'Origen',
+                                 'Tecnico_Anterior_ID', 'Tecnico_Anterior_Nombre',
+                                 'Tecnico_Nuevo_ID', 'Tecnico_Nuevo_Nombre', 'Motivo', 'Creado_En'])
+          && d.keys().hasAll(['idCuenta', 'ID_Ticket', 'Tipo', 'Actor_UID', 'Creado_En'])
+          && d.ID_Ticket is string && d.ID_Ticket.size() <= 36
+          && d.Tipo in ['ASIGNACION', 'REASIGNACION', 'CANCELACION']
+          && d.idCuenta == idCuentaSesion()
+          && d.Actor_UID == request.auth.uid
+          && d.Creado_En == request.time
+          && (!('Actor_Nombre' in d) || (d.Actor_Nombre is string && d.Actor_Nombre.size() <= 80))
+          && (!('Origen' in d) || d.Origen in ['AUTO', 'MANUAL'])
+          && (!('Motivo' in d) || (d.Motivo is string && d.Motivo.size() <= 300))
+          && get(ruta).data.idCuenta == d.idCuenta
+          && (d.Tipo == 'ASIGNACION' || (d.Motivo is string && d.Motivo.size() >= 10))
+          && (d.Tipo != 'REASIGNACION'
+              || idAuditoria == d.ID_Ticket + '_' + string(getAfter(ruta).data.get('Num_Reasignaciones', 0)))
+          && (d.Tipo == 'CANCELACION'
+              ? getAfter(ruta).data.Estado == 'Cancelado'
+              : getAfter(ruta).data.get('ID_Tecnico', null) == d.get('Tecnico_Nuevo_ID', null));
+      }
+
+      // Eventos de ejecución (Módulo 3): pausa, bloqueo y reanudación del técnico responsable.
+      // El registro solo existe si el ticket cambió exactamente en ese lote (getAfter) y su id
+      // `{idTicket}_e{n}` sigue el contador `Num_Eventos`, así que no se pueden inventar ni repetir.
+      function eventoEjecucionValido() {
+        let d = request.resource.data;
+        let ruta = /databases/$(database)/documents/tickets/$(d.ID_Ticket);
+        let antes = get(ruta).data;
+        let despues = getAfter(ruta).data;
+        let n = antes.get('Num_Eventos', 0) + 1;
+        return d.keys().hasOnly(['idCuenta', 'ID_Ticket', 'Tipo', 'Actor_UID', 'Actor_Nombre',
+                                 'Motivo_Codigo', 'Detalle', 'Creado_En'])
+          && d.keys().hasAll(['idCuenta', 'ID_Ticket', 'Tipo', 'Actor_UID', 'Motivo_Codigo', 'Creado_En'])
+          && d.ID_Ticket is string && d.ID_Ticket.size() <= 36
+          && d.Tipo in ['PAUSA', 'BLOQUEO', 'REANUDACION', 'CIERRE', 'EN_CAMINO']
+          && d.idCuenta == idCuentaSesion()
+          && d.Actor_UID == request.auth.uid
+          && d.Creado_En == request.time
+          && (!('Actor_Nombre' in d) || (d.Actor_Nombre is string && d.Actor_Nombre.size() <= 80))
+          && antes.idCuenta == d.idCuenta
+          && antes.get('ID_Tecnico', null) is string
+          && get(/databases/$(database)/documents/tecnicos/$(antes.ID_Tecnico)).data.uidAuth == request.auth.uid
+          && idAuditoria == d.ID_Ticket + '_e' + string(n)
+          && despues.get('Num_Eventos', 0) == n
+          && (d.Tipo == 'EN_CAMINO'
+              ? (antes.get('Tipo', 'INTERNO') == 'SERVICIO_CAMPO'
+                 && antes.Estado == 'Abierto'
+                 && despues.Estado == 'Abierto'
+                 && antes.get('En_Camino_En', null) == null
+                 && despues.get('En_Camino_En', null) != null
+                 && d.Motivo_Codigo == 'EN_CAMINO'
+                 && !('Detalle' in d))
+              : d.Tipo == 'CIERRE'
+              ? (antes.Estado == 'En Progreso'
+                 && despues.Estado == 'Cerrado'
+                 && antes.get('Suspension_Tipo', null) == null
+                 && !('Detalle' in d)
+                 && d.Motivo_Codigo == despues.get('Causa_Falla', 'NO_INDICADA'))
+              : (d.Tipo == 'REANUDACION'
+                 ? (antes.get('Suspension_Tipo', null) != null
+                    && d.Motivo_Codigo == antes.Suspension_Motivo
+                    && !('Detalle' in d)
+                    && despues.get('Suspension_Tipo', null) == null)
+                 : (antes.get('Suspension_Tipo', null) == null
+                    && despues.get('Suspension_Tipo', null) == d.Tipo
+                    && despues.get('Suspension_Motivo', null) == d.Motivo_Codigo
+                    && despues.get('Suspension_Detalle', null) == d.get('Detalle', null))));
+      }
+
+      // Cambio de impacto (prioridad) por un administrador: el registro existe solo si el ticket cambió
+      // exactamente así en ese lote y su id `{idTicket}_i{n}` sigue el contador `Num_Cambios_Impacto`.
+      function cambioImpactoValido() {
+        let d = request.resource.data;
+        let ruta = /databases/$(database)/documents/tickets/$(d.ID_Ticket);
+        let antes = get(ruta).data;
+        let despues = getAfter(ruta).data;
+        let n = antes.get('Num_Cambios_Impacto', 0) + 1;
+        return d.keys().hasOnly(['idCuenta', 'ID_Ticket', 'Tipo', 'Actor_UID', 'Actor_Nombre',
+                                 'Impacto_Anterior', 'Impacto_Nuevo', 'Creado_En'])
+          && d.keys().hasAll(['idCuenta', 'ID_Ticket', 'Tipo', 'Actor_UID', 'Impacto_Anterior', 'Impacto_Nuevo', 'Creado_En'])
+          && d.Tipo == 'IMPACTO'
+          && d.ID_Ticket is string && d.ID_Ticket.size() <= 36
+          && d.idCuenta == idCuentaSesion()
+          && d.Actor_UID == request.auth.uid
+          && d.Creado_En == request.time
+          && (!('Actor_Nombre' in d) || (d.Actor_Nombre is string && d.Actor_Nombre.size() <= 80))
+          && antes.idCuenta == d.idCuenta
+          && idAuditoria == d.ID_Ticket + '_i' + string(n)
+          && despues.get('Num_Cambios_Impacto', 0) == n
+          && d.Impacto_Anterior == antes.Impacto
+          && d.Impacto_Nuevo == despues.Impacto;
+      }
+
+      allow read: if esAdminDeCuenta() && resource.data.idCuenta == idCuentaSesion();
+      allow create: if (esAdminDeCuenta() && (auditoriaValida() || cambioImpactoValido()))
+        || (esTecnicoDeCuenta() && eventoEjecucionValido());
+      allow update, delete: if false;
+    }
+
+    // ========================================================= TICKETS_ACTIVOS
+    // Cerrojo RN-101. Solo se crea junto a su ticket; se libera (delete) al cerrar.
+    match /tickets_activos/{idQR} {
+      // El cerrojo nace con su ticket, en el mismo lote, y pertenece a la etiqueta y a la empresa de ESE ticket (RD-112).
+      // Antes solo se exigía que existiera algún ticket con ese identificador: con una etiqueta a la vista bastaba crear un
+      // cerrojo que apuntara a un ticket ya existente (propio o de otra empresa) para dejarla bloqueada sin que hubiera un
+      // reporte que atender, porque solo el cierre o la cancelación de ese ticket lo libera.
+      function cerrojoDeTicketNuevo() {
+        let d = request.resource.data;
+        let ruta = /databases/$(database)/documents/tickets/$(d.ID_Ticket);
+        let ticket = getAfter(ruta).data;
+        return !exists(ruta)
+          && ticket.ID_QR == idQR
+          && ticket.idCuenta == d.idCuenta
+          && ticket.Estado == 'Abierto';
+      }
+
+      // Lectura puntual pública: la pantalla del QR informa si ya hay un reporte.
+      allow get: if true;
+      allow list: if false;
+      allow create: if request.resource.data.keys().hasOnly(['ID_QR', 'ID_Ticket', 'idCuenta', 'Creado_En'])
+        && request.resource.data.ID_QR == idQR
+        && request.resource.data.Creado_En == request.time
+        && get(/databases/$(database)/documents/Ubicaciones_QR/$(idQR)).data.idCuenta == request.resource.data.idCuenta
+        && existsAfter(/databases/$(database)/documents/tickets/$(request.resource.data.ID_Ticket))
+        && cerrojoDeTicketNuevo();
+      allow update: if false;
+      // Solo se libera junto con el cierre o la cancelación del ticket asociado.
+      allow delete: if esAdminDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && getAfter(/databases/$(database)/documents/tickets/$(resource.data.ID_Ticket)).data.Estado in ['Cancelado', 'Cerrado'];
+      // El técnico responsable libera el cerrojo solo en el mismo lote en que cierra su ticket (Paso 3.3).
+      allow delete: if esTecnicoDeCuenta()
+        && resource.data.idCuenta == idCuentaSesion()
+        && getAfter(/databases/$(database)/documents/tickets/$(resource.data.ID_Ticket)).data.Estado == 'Cerrado'
+        && getAfter(/databases/$(database)/documents/tickets/$(resource.data.ID_Ticket)).data.get('Cerrado_Por', null) == request.auth.uid;
+    }
+
+    // ===================================================== EVIDENCIAS_TICKETS
+    // Controlador de piloto de la evidencia (RD-020, Spark): la foto final comprimida vive en un documento
+    // aparte, no dentro del ticket, para que las listas y los paneles no descarguen imágenes. Un documento
+    // por ticket (`{idTicket}`), inmutable, creado por el técnico responsable en el mismo lote del cierre.
+    // Límite de Firestore: 1 MiB por documento; aquí se exige ≤ 200.000 caracteres de datos (≈ 150 KB).
+    // Solo la administración de la empresa la lee.
+    match /evidencias_tickets/{idTicket} {
+      function evidenciaValida() {
+        let d = request.resource.data;
+        let ruta = /databases/$(database)/documents/tickets/$(idTicket);
+        let antes = get(ruta).data;
+        let despues = getAfter(ruta).data;
+        return d.keys().hasOnly(['idCuenta', 'ID_Ticket', 'Tipo', 'Mime', 'Datos', 'Bytes', 'Ancho', 'Alto',
+                                 'Subido_Por', 'Subido_En'])
+          && d.keys().hasAll(['idCuenta', 'ID_Ticket', 'Tipo', 'Mime', 'Datos', 'Bytes', 'Subido_Por', 'Subido_En'])
+          && d.ID_Ticket == idTicket
+          && d.Tipo == 'FINAL'
+          && d.idCuenta == idCuentaSesion()
+          && antes.idCuenta == d.idCuenta
+          && d.Mime in ['image/jpeg', 'image/webp']
+          && d.Bytes is int && d.Bytes > 0 && d.Bytes <= 150000
+          && d.Datos is string && d.Datos.size() >= d.Bytes && d.Datos.size() <= 200000
+          && (!('Ancho' in d) || (d.Ancho is int && d.Ancho > 0 && d.Ancho <= 4096))
+          && (!('Alto' in d) || (d.Alto is int && d.Alto > 0 && d.Alto <= 4096))
+          && d.Subido_Por == request.auth.uid
+          && d.Subido_En == request.time
+          && antes.get('ID_Tecnico', null) is string
+          && get(/databases/$(database)/documents/tecnicos/$(antes.ID_Tecnico)).data.uidAuth == request.auth.uid
+          && despues.Estado == 'Cerrado'
+          && despues.get('Cerrado_Por', null) == request.auth.uid
+          && despues.get('Evidencia_Foto_Final', null) is map
+          && despues.Evidencia_Foto_Final.Ruta == 'evidencias_tickets/' + idTicket;
+      }
+
+      allow create: if esTecnicoDeCuenta() && evidenciaValida();
+      allow read: if esAdminDeCuenta() && resource.data.idCuenta == idCuentaSesion();
+      allow update, delete: if false;
+    }
+
+    // ================================================= DENEGACIÓN POR DEFECTO
+    match /{documento=**} {
+      allow read, write: if false;
+    }
+  }
+}

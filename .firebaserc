@@ -1,0 +1,7 @@
+{
+  "projects": {
+    "default": "fixent-b6102",
+    "produccion": "fixent-b6102",
+    "desarrollo": "fixent-dev"
+  }
+}

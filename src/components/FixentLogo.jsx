@@ -1,11 +1,5 @@
 import { useId } from 'react';
 
-// Silueta del hexágono corporativo expresada en porcentajes del viewBox (24x24).
-// Permite recortar efectos superpuestos (destellos) a la forma real de la marca,
-// sin recurrir a cajas con fondo ni a contenedores con overflow.
-export const RECORTE_HEXAGONO =
-  'polygon(50% 8.33%, 87.5% 29.17%, 87.5% 70.83%, 50% 91.67%, 12.5% 70.83%, 12.5% 29.17%)';
-
 export default function FixentLogo({ className = '' }) {
   const uniqueId = useId();
 

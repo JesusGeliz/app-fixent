@@ -32,7 +32,10 @@
 | ID Regla | Módulo | Tipo de Regla | Descripción Técnica Inquebrantable |
 | :--- | :--- | :--- | :--- |
 | **RN-001** | Seguridad | Restricción | El sistema debe denegar el acceso a las bandejas internas a cualquier usuario sin un token de sesión (JWT/Cookie) válido[cite: 4]. |
-| **RN-002** | Seguridad | Infraestructura | Los correos transaccionales (ej. Recuperación de Acceso) en Producción deben enviarse a través de un dominio personalizado validado (SPF/DKIM) para evitar filtros de Spam[cite: 4]. |
+| **RN-002** | Seguridad | Infraestructura | Los correos transaccionales (recuperación de acceso e invitación de colaboradores) se envían por Firebase Authentication. En producción el dominio de envío debe validarse (SPF/DKIM) en la consola de Firebase; la aplicación nunca muestra ni persiste contraseñas. |
+| **RN-003** | Seguridad | Aislamiento | Todo documento operativo (`tecnicos`, `matriz_especialidades`, `notificaciones`, `Ubicaciones_QR`, `registros_turno`) debe incluir `idCuenta`. Las reglas de Firestore niegan lectura y escritura si el campo no coincide con el perfil de sesión. |
+| **RN-004** | Identidad | Alta | El registro de cuenta corporativa crea, en una sola transacción de cliente: usuario Auth, documento `cuentas/{uid}` y perfil `usuarios/{uid}` con rol socio. El equipo operativo nace vacío. |
+| **RN-005** | Identidad | Invitación | El alta de un colaborador crea (o reutiliza) la cuenta Auth en una instancia secundaria, dispara `sendPasswordResetEmail` y persiste el registro en `tecnicos` con el `idCuenta` del administrador. |
 | **RN-101** | Captura | Validación | Si existe un ticket previo en estado "Abierto" o "En Progreso" para un ID_QR específico, se bloqueará la creación de un nuevo reporte[cite: 4]. |
 | **RN-102** | Captura | Estructura | Todo ID generado en modo Offline debe utilizar el estándar UUID para prevenir colisiones de bases de datos al sincronizar[cite: 4]. |
 | **RN-201** | Gestión | Decisión | El motor solo auto-asignará un ticket si el ID_Categoria_Falla coincide exactamente con el ID_Especialidad de un Técnico activo[cite: 4]. |
