@@ -12,6 +12,7 @@ const grupoDeVendor = (id) => {
 }
 
 export default defineConfig({
+  base: '/app-fixent/',
   build: {
     // vendor-firebase (Auth + Firestore + Functions) pesa ~620 kB (184 kB gzip) por naturaleza del SDK.
     chunkSizeWarningLimit: 700,
