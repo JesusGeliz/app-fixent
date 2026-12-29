@@ -1,3 +1,4 @@
+
 name: CI
 
 on:
@@ -10,20 +11,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
-      - run: npm ci
+          java-version: 25
+
+      - name: Instalar dependencias
+        run: npm ci
+
       - name: Lint
         run: npm run lint
+
       - name: Pruebas de unidad y de contrato
         run: npm run test:unidad
+
       - name: Build
         run: npm run build
+
       - name: Pruebas de reglas de Firestore (emulador)
         run: npx --yes firebase-tools emulators:exec --only firestore --project demo-fixent "node --test tests/reglas/*.test.js"
